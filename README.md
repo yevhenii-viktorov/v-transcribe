@@ -171,7 +171,7 @@ v-transcribe/
 │   ├── test_locally.sh   # Local development setup
 │   └── cleanup.sh        # Cleanup script
 ├── docs/
-│   └── initial.md        # Project requirements  
+│   └── DESIGN.md         # System architecture and design  
 ├── docker-compose.yml    # Full production setup
 ├── docker-compose.local.yml # Local development setup
 ├── nginx.conf           # Nginx configuration
