@@ -34,9 +34,11 @@ yt-dlp updates itself before every job, since it breaks whenever YouTube changes
 
 ## Deploy
 
+This checkout, `/opt/v-transcribe` on the media server, is the live folder.
+
 ```bash
-make test     # gofmt, vet, unit tests (-race); needs only Go
-make deploy   # test, rsync to media-server:/opt/v-transcribe, docker compose up -d --build there
+make test     # gofmt, vet, unit tests (-race) in a golang container
+make deploy   # test, then docker compose up -d --build from this checkout
 make logs
 ```
 

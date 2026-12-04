@@ -26,21 +26,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 One Go file (`api/main.go`) that turns a YouTube link into text: the video's own captions,
-else YouTube's auto captions in the spoken language, else whisper.cpp on the audio. It runs in
-Docker on the media server (192.168.0.60, ssh alias `media-server`), never on the Mac. README.md
-has the API and the deploy details.
+else YouTube's auto captions in the spoken language, else whisper.cpp on the audio. This checkout,
+`/opt/v-transcribe` on the media server (192.168.0.60), is the live folder: the container is built
+from it. README.md has the API and the deploy details.
 
 ## Commands
 
 ```bash
-make test     # gofmt check, vet, unit tests with -race (no network, no yt-dlp needed)
-make deploy   # test, rsync to media-server:/opt/v-transcribe, docker compose up -d --build there
+make test     # gofmt check, vet, unit tests with -race, in a golang container (no Go on the server)
+make deploy   # test, then docker compose up -d --build from this checkout
 make logs     # follow the container log
 ```
 
 ## Things to know
 
-- yt-dlp, ffmpeg, whisper-cli and deno exist only in the image, not on the Mac.
+- yt-dlp, ffmpeg, whisper-cli and deno exist only in the image, not on the host.
 - The job ID is the YouTube video ID; links are parsed strictly and yt-dlp only ever gets a
   rebuilt `https://www.youtube.com/watch?v=ID` after `--`.
 - The API listens on 127.0.0.1:8792. lan-proxy (`/opt/lan-proxy/Caddyfile`) exposes only
