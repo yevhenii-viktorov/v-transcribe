@@ -1,782 +1,579 @@
+// v-transcribe turns a YouTube link into text: the video's own captions when it has them,
+// YouTube's auto captions next, and whisper.cpp on the audio as the last resort.
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
+	"html/template"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 type Job struct {
-	ID             string    `json:"id"`
-	Status         string    `json:"status"`
-	URL            string    `json:"url,omitempty"`
-	File           string    `json:"file,omitempty"`
-	AudioFile      string    `json:"audio_file,omitempty"`
-	Text           string    `json:"text,omitempty"`
-	Progress       int       `json:"progress"`
-	AudioProgress  int       `json:"audio_progress"`
-	TranscriptProgress int   `json:"transcript_progress"`
-	Error          string    `json:"error,omitempty"`
-	Created        time.Time `json:"created"`
-	
-	// Video metadata
-	Title          string    `json:"title,omitempty"`
-	Description    string    `json:"description,omitempty"`
-	Thumbnail      string    `json:"thumbnail,omitempty"`
-	Duration       int       `json:"duration,omitempty"`
-	ChannelName    string    `json:"channel_name,omitempty"`
+	ID       string    `json:"id"`
+	URL      string    `json:"url"`
+	Status   string    `json:"status"` // queued, running, done, error
+	Title    string    `json:"title,omitempty"`
+	Channel  string    `json:"channel,omitempty"`
+	Method   string    `json:"method,omitempty"` // captions, auto-captions, whisper
+	Language string    `json:"language,omitempty"`
+	Text     string    `json:"text,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	Created  time.Time `json:"created"`
+	Finished time.Time `json:"finished,omitzero"`
 }
 
-var (
-	jobs   = make(map[string]*Job)
-	jobsMu sync.RWMutex
-	
-	jobQueue = make(chan string, 100)
-)
+type app struct {
+	mu    sync.Mutex
+	jobs  map[string]*Job
+	queue chan string
+
+	jobsDir    string
+	tmpDir     string
+	model      string
+	threads    string
+	maxWhisper time.Duration
+	jobTimeout time.Duration
+}
+
+var errQueueFull = errors.New("queue is full, try again later")
 
 func main() {
-	if err := os.MkdirAll("/data", 0755); err != nil {
-		log.Printf("Warning: Could not create /data directory: %v", err)
+	dataDir := env("DATA_DIR", "/data")
+	maxMinutes, _ := strconv.Atoi(env("MAX_WHISPER_MINUTES", "120"))
+	a := &app{
+		jobs:       map[string]*Job{},
+		queue:      make(chan string, 20),
+		jobsDir:    filepath.Join(dataDir, "jobs"),
+		tmpDir:     filepath.Join(dataDir, "tmp"),
+		model:      env("WHISPER_MODEL", "/models/ggml-small.bin"),
+		threads:    env("WHISPER_THREADS", "4"),
+		maxWhisper: time.Duration(maxMinutes) * time.Minute,
+		jobTimeout: 3 * time.Hour,
 	}
-	
-	if err := os.MkdirAll("/data/jobs", 0755); err != nil {
-		log.Printf("Warning: Could not create /data/jobs directory: %v", err)
-	}
-	
-	loadJobsFromDisk()
-	go backgroundWorker()
-	http.HandleFunc("/job", handleJob)
-	http.HandleFunc("/job/", handleGetJob)
-	http.HandleFunc("/jobs/active", handleGetActiveJobs)
-	http.HandleFunc("/jobs/history", handleGetJobHistory)
-	http.Handle("/files/", http.StripPrefix("/files/", http.FileServer(http.Dir("/data"))))
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-		if r.Method == "OPTIONS" {
-			return
+	os.RemoveAll(a.tmpDir)
+	for _, d := range []string{a.jobsDir, a.tmpDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			log.Fatal(err)
 		}
+	}
+	if err := a.load(); err != nil {
+		log.Fatal(err)
+	}
+	go a.worker()
 
-		http.NotFound(w, r)
-	})
-
-	log.Println("Server starting on :8081")
-	log.Fatal(http.ListenAndServe(":8081", nil))
+	listen := env("LISTEN", "127.0.0.1:8792")
+	log.Printf("listening on %s", listen)
+	log.Fatal(http.ListenAndServe(listen, a.routes()))
 }
 
-func handleJob(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
 
-	if r.Method == "OPTIONS" {
-		return
+func (a *app) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /job", a.handleSubmit)
+	mux.HandleFunc("GET /job/{id}", a.handleJob)
+	mux.HandleFunc("GET /t/{file}", a.handlePage)
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
+	return mux
+}
+
+// Jobs
+
+var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+
+// videoID accepts only links to a single YouTube video and returns its ID. Everything handed
+// to yt-dlp is rebuilt from that ID, so nothing from the request reaches it as an option or URL.
+func videoID(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", false
+	}
+	var id string
+	switch strings.ToLower(u.Hostname()) {
+	case "youtu.be":
+		id = strings.TrimPrefix(u.Path, "/")
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com":
+		if u.Path == "/watch" {
+			id = u.Query().Get("v")
+		} else if parts := strings.Split(strings.Trim(u.Path, "/"), "/"); len(parts) == 2 {
+			switch parts[0] {
+			case "shorts", "embed", "live", "v":
+				id = parts[1]
+			}
+		}
+	}
+	return id, videoIDRe.MatchString(id)
+}
+
+func watchURL(id string) string { return "https://www.youtube.com/watch?v=" + id }
+
+// submit queues a video unless it is already queued, running or done. A failed one is retried.
+func (a *app) submit(id string) (Job, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if j, ok := a.jobs[id]; ok && j.Status != "error" {
+		return *j, nil
+	}
+	select {
+	case a.queue <- id:
+	default:
+		return Job{}, errQueueFull
+	}
+	j := &Job{ID: id, URL: watchURL(id), Status: "queued", Created: time.Now().UTC()}
+	a.jobs[id] = j
+	a.save(j)
+	return *j, nil
+}
+
+func (a *app) get(id string) (Job, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j, ok := a.jobs[id]
+	if !ok {
+		return Job{}, false
+	}
+	return *j, true
+}
+
+func (a *app) update(id string, change func(*Job)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j := a.jobs[id]
+	change(j)
+	a.save(j)
+}
+
+// save is called with a.mu held.
+func (a *app) save(j *Job) {
+	data, err := json.MarshalIndent(j, "", "  ")
+	if err == nil {
+		path := filepath.Join(a.jobsDir, j.ID+".json")
+		if err = os.WriteFile(path+".tmp", data, 0o644); err == nil {
+			err = os.Rename(path+".tmp", path)
+		}
+	}
+	if err != nil {
+		log.Printf("save %s: %v", j.ID, err)
+	}
+}
+
+// load reads saved jobs. One that was queued or running when the service stopped is marked
+// failed, so submitting it again starts it over.
+func (a *app) load() error {
+	files, err := filepath.Glob(filepath.Join(a.jobsDir, "*.json"))
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		var j Job
+		if err := json.Unmarshal(data, &j); err != nil {
+			return fmt.Errorf("%s: %w", f, err)
+		}
+		if j.Status == "queued" || j.Status == "running" {
+			j.Status, j.Error = "error", "interrupted by a restart, submit it again"
+			a.save(&j)
+		}
+		a.jobs[j.ID] = &j
+	}
+	return nil
+}
+
+func (a *app) worker() {
+	for id := range a.queue {
+		a.process(id)
+	}
+}
+
+func (a *app) process(id string) {
+	a.update(id, func(j *Job) { j.Status = "running" })
+	log.Printf("%s: started", id)
+	method, lang, text, err := a.transcribe(id)
+	a.update(id, func(j *Job) {
+		j.Finished = time.Now().UTC()
+		if err != nil {
+			j.Status, j.Error = "error", err.Error()
+			return
+		}
+		j.Status, j.Method, j.Language, j.Text = "done", method, lang, text
+	})
+	log.Printf("%s: finished (%s) err=%v", id, method, err)
+}
+
+// Transcription
+
+type videoInfo struct {
+	Title        string                     `json:"title"`
+	Channel      string                     `json:"channel"`
+	Duration     float64                    `json:"duration"`
+	Language     string                     `json:"language"`
+	LiveStatus   string                     `json:"live_status"`
+	Subtitles    map[string]json.RawMessage `json:"subtitles"`
+	AutoCaptions map[string]json.RawMessage `json:"automatic_captions"`
+}
+
+func (a *app) transcribe(id string) (method, lang, text string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), a.jobTimeout)
+	defer cancel()
+	dir, err := os.MkdirTemp(a.tmpDir, id+"-")
+	if err != nil {
+		return "", "", "", err
+	}
+	defer os.RemoveAll(dir)
+	src := watchURL(id)
+
+	// yt-dlp breaks whenever YouTube changes; keep it current. A failed update is not fatal.
+	upCtx, upCancel := context.WithTimeout(ctx, time.Minute)
+	if _, err := run(upCtx, "yt-dlp", "-U"); err != nil {
+		log.Printf("%s: yt-dlp update: %v", id, err)
+	}
+	upCancel()
+
+	out, err := run(ctx, "yt-dlp", "-J", "--skip-download", "--no-warnings", "--", src)
+	if err != nil {
+		return "", "", "", err
+	}
+	var info videoInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		return "", "", "", fmt.Errorf("reading video info: %w", err)
+	}
+	a.update(id, func(j *Job) { j.Title, j.Channel = info.Title, info.Channel })
+	if info.LiveStatus == "is_live" || info.LiveStatus == "is_upcoming" {
+		return "", "", "", errors.New("live streams can't be transcribed until they end")
 	}
 
-	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
+	if track := pickCaptions(info.Subtitles, info.Language); track != "" {
+		if text, err := fetchCaptions(ctx, dir, src, "--write-subs", track); err != nil {
+			log.Printf("%s: captions %s: %v", id, track, err)
+		} else if text != "" {
+			return "captions", track, text, nil
+		}
+	}
+	if track := pickAutoCaptions(info.AutoCaptions, info.Language); track != "" {
+		if text, err := fetchCaptions(ctx, dir, src, "--write-auto-subs", track); err != nil {
+			log.Printf("%s: auto captions %s: %v", id, track, err)
+		} else if text != "" {
+			return "auto-captions", strings.TrimSuffix(track, "-orig"), text, nil
+		}
 	}
 
-	var payload struct {
+	if minutes := info.Duration / 60; minutes > a.maxWhisper.Minutes() {
+		return "", "", "", fmt.Errorf("no captions, and at %.0f minutes the video is over the %.0f-minute limit for Whisper",
+			minutes, a.maxWhisper.Minutes())
+	}
+	text, err = a.whisper(ctx, dir, src)
+	return "whisper", "", text, err
+}
+
+// pickCaptions picks the video's own captions: its language, else English, else the first.
+func pickCaptions(tracks map[string]json.RawMessage, lang string) string {
+	keys := sortedKeys(tracks)
+	for _, want := range []string{lang, "en"} {
+		for _, k := range keys {
+			if want != "" && (k == want || strings.HasPrefix(k, want+"-")) {
+				return k
+			}
+		}
+	}
+	if len(keys) > 0 {
+		return keys[0]
+	}
+	return ""
+}
+
+// pickAutoCaptions picks YouTube's speech recognition in the spoken language, never one of the
+// machine translations it also offers.
+func pickAutoCaptions(tracks map[string]json.RawMessage, lang string) string {
+	keys := sortedKeys(tracks)
+	for _, k := range keys {
+		if strings.HasSuffix(k, "-orig") {
+			return k
+		}
+	}
+	if _, ok := tracks[lang]; ok && lang != "" {
+		return lang
+	}
+	return ""
+}
+
+func sortedKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if k != "live_chat" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func fetchCaptions(ctx context.Context, dir, src, flag, track string) (string, error) {
+	if _, err := run(ctx, "yt-dlp", "--skip-download", "--no-warnings", flag,
+		"--sub-langs", "^"+regexp.QuoteMeta(track)+"$", "--sub-format", "vtt",
+		"-o", filepath.Join(dir, "captions"), "--", src); err != nil {
+		return "", err
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "captions*.vtt"))
+	if len(files) == 0 {
+		return "", errors.New("yt-dlp wrote no captions file")
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		return "", err
+	}
+	return paragraphs(vttText(string(data))), nil
+}
+
+func (a *app) whisper(ctx context.Context, dir, src string) (string, error) {
+	if _, err := run(ctx, "yt-dlp", "--no-warnings", "-f", "bestaudio/best",
+		"-o", filepath.Join(dir, "audio.%(ext)s"), "--", src); err != nil {
+		return "", err
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "audio.*"))
+	if len(files) == 0 {
+		return "", errors.New("yt-dlp wrote no audio file")
+	}
+	wav := filepath.Join(dir, "speech.wav")
+	if _, err := run(ctx, "ffmpeg", "-nostdin", "-loglevel", "error", "-i", files[0],
+		"-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav); err != nil {
+		return "", err
+	}
+	os.Remove(files[0])
+	outBase := filepath.Join(dir, "transcript")
+	if _, err := run(ctx, "whisper-cli", "-m", a.model, "-f", wav, "-l", "auto",
+		"-t", a.threads, "-otxt", "-of", outBase, "-np"); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(outBase + ".txt")
+	if err != nil {
+		return "", err
+	}
+	text := paragraphs(string(data))
+	if text == "" {
+		return "", errors.New("whisper heard no speech")
+	}
+	return text, nil
+}
+
+// run returns the command's stdout, or an error carrying the last line it printed to stderr.
+func run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		return out, nil
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%s: timed out", name)
+	}
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if len(last) > 300 {
+		last = last[:300]
+	}
+	if last == "" {
+		last = err.Error()
+	}
+	return nil, fmt.Errorf("%s: %s", name, last)
+}
+
+var vttTag = regexp.MustCompile(`<[^>]*>`)
+
+// vttText keeps only the spoken words of a WebVTT file. YouTube's auto captions repeat each line
+// in the next cue, so a line equal to the one before it is dropped.
+func vttText(vtt string) string {
+	lines := strings.Split(strings.ReplaceAll(vtt, "\r\n", "\n"), "\n")
+	var out []string
+	last := ""
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		nextIsTiming := i+1 < len(lines) && strings.Contains(lines[i+1], "-->")
+		if line == "" || nextIsTiming || strings.Contains(line, "-->") || strings.HasPrefix(line, "WEBVTT") ||
+			strings.HasPrefix(line, "Kind:") || strings.HasPrefix(line, "Language:") || strings.HasPrefix(line, "NOTE") {
+			continue
+		}
+		text := strings.Join(strings.Fields(html.UnescapeString(vttTag.ReplaceAllString(line, ""))), " ")
+		if text == "" || text == last {
+			continue
+		}
+		out = append(out, text)
+		last = text
+	}
+	return strings.Join(out, " ")
+}
+
+// paragraphs rewraps text into paragraphs of a few sentences, split by blank lines. Text without
+// punctuation (auto captions) is split at word boundaries instead.
+func paragraphs(text string) string {
+	var paras []string
+	var b strings.Builder
+	for _, w := range strings.Fields(text) {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(w)
+		sentenceEnd := strings.HasSuffix(w, ".") || strings.HasSuffix(w, "?") || strings.HasSuffix(w, "!")
+		if (sentenceEnd && b.Len() >= 500) || b.Len() >= 1000 {
+			paras = append(paras, b.String())
+			b.Reset()
+		}
+	}
+	if b.Len() > 0 {
+		paras = append(paras, b.String())
+	}
+	return strings.Join(paras, "\n\n")
+}
+
+// HTTP
+
+func (a *app) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
 		URL string `json:"url"`
 	}
-
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "expected JSON {\"url\": \"...\"}", http.StatusBadRequest)
 		return
 	}
-
-	if payload.URL == "" {
-		http.Error(w, "URL is required", http.StatusBadRequest)
+	id, ok := videoID(req.URL)
+	if !ok {
+		http.Error(w, "not a link to a YouTube video", http.StatusBadRequest)
 		return
 	}
-
-	if !isValidYouTubeURL(payload.URL) {
-		http.Error(w, "Invalid YouTube URL", http.StatusBadRequest)
-		return
-	}
-
-	id := uuid.NewString()
-	job := &Job{
-		ID:       id,
-		Status:   "queued",
-		URL:      payload.URL,
-		Progress: 0,
-		Created:  time.Now(),
-	}
-
-	jobsMu.Lock()
-	jobs[id] = job
-	jobsMu.Unlock()
-
-	select {
-	case jobQueue <- id:
-		log.Printf("Job %s queued for background processing", id)
-	default:
-		log.Printf("Job queue full, processing job %s immediately", id)
-		go processJob(job, payload.URL)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(job)
-}
-
-func handleGetJob(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-
-	id := strings.TrimPrefix(r.URL.Path, "/job/")
-	if id == "" {
-		http.Error(w, "Job ID required", http.StatusBadRequest)
-		return
-	}
-
-	jobsMu.RLock()
-	job, exists := jobs[id]
-	jobsMu.RUnlock()
-
-	if !exists {
-		http.Error(w, "Job not found", http.StatusNotFound)
-		return
-	}
-
-	json.NewEncoder(w).Encode(job)
-}
-
-func handleGetActiveJobs(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method != "GET" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	jobsMu.RLock()
-	activeJobs := make([]*Job, 0)
-	for _, job := range jobs {
-		// Return jobs that are active or recently completed (last 24 hours)
-		if job.Status != "done" && job.Status != "error" {
-			activeJobs = append(activeJobs, job)
-		} else {
-			// Check if completed recently
-			if time.Since(job.Created).Hours() < 24 {
-				activeJobs = append(activeJobs, job)
-			}
-		}
-	}
-	jobsMu.RUnlock()
-
-	json.NewEncoder(w).Encode(activeJobs)
-}
-
-func handleGetJobHistory(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method != "GET" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	jobsMu.RLock()
-	historyJobs := make([]*Job, 0)
-	for _, job := range jobs {
-		// Return only completed jobs sorted by creation date (newest first)
-		if job.Status == "done" {
-			historyJobs = append(historyJobs, job)
-		}
-	}
-	jobsMu.RUnlock()
-	
-	// Sort by creation date (newest first)
-	for i := 0; i < len(historyJobs)-1; i++ {
-		for j := i + 1; j < len(historyJobs); j++ {
-			if historyJobs[i].Created.Before(historyJobs[j].Created) {
-				historyJobs[i], historyJobs[j] = historyJobs[j], historyJobs[i]
-			}
-		}
-	}
-
-	json.NewEncoder(w).Encode(historyJobs)
-}
-
-func processJob(job *Job, url string) {
-	defer func() {
-		if r := recover(); r != nil {
-			updateJobStatusDetailed(job, "error", 0, 0, 0, fmt.Sprintf("Internal error: %v", r))
-		}
-	}()
-
-	// Step 0: Extract video metadata
-	updateJobStatusDetailed(job, "fetching_info", 10, 0, 0, "")
-	if err := extractVideoMetadata(job, url); err != nil {
-		log.Printf("Warning: Failed to extract video metadata: %v", err)
-		// Continue processing even if metadata extraction fails
-	}
-
-	// Step 1: Download audio
-	updateJobStatusDetailed(job, "downloading", 25, 0, 0, "")
-	audioFile, err := downloadAudio(job.ID, url)
+	j, err := a.submit(id)
 	if err != nil {
-		updateJobStatusDetailed(job, "error", 0, 0, 0, fmt.Sprintf("Download failed: %v", err))
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	
-	// Copy audio to data directory for serving
-	audioFilename := fmt.Sprintf("%s.wav", job.ID)
-	audioPath := filepath.Join("/data", audioFilename)
-	if err := copyFile(audioFile, audioPath); err != nil {
-		log.Printf("Warning: Failed to copy audio file for serving: %v", err)
-	} else {
-		jobsMu.Lock()
-		job.AudioFile = "/files/" + audioFilename
-		jobsMu.Unlock()
-		log.Printf("Audio file available for download: /files/%s", audioFilename)
-	}
-	
-	// Audio download complete
-	updateJobStatusDetailed(job, "transcribing", 50, 100, 0, "")
-
-	// Step 2: Transcribe
-	transcript, err := transcribeAudio(audioFile)
-	if err != nil {
-		updateJobStatusDetailed(job, "error", 0, 100, 0, fmt.Sprintf("Transcription failed: %v", err))
-		return
-	}
-
-	// Step 3: Save result
-	updateJobStatusDetailed(job, "saving", 90, 100, 90, "")
-	filename := fmt.Sprintf("%s.txt", job.ID)
-	filepath := filepath.Join("/data", filename)
-
-	if err := os.WriteFile(filepath, []byte(transcript), 0644); err != nil {
-		updateJobStatusDetailed(job, "error", 0, 100, 0, fmt.Sprintf("Save failed: %v", err))
-		return
-	}
-
-	// Complete
-	jobsMu.Lock()
-	job.Status = "done"
-	job.Progress = 100
-	job.AudioProgress = 100
-	job.TranscriptProgress = 100
-	job.Text = transcript
-	job.File = "/files/" + filename
-	jobsMu.Unlock()
-	
-	// Save final job state
-	saveJobToDisk(job)
+	writeJSON(w, j)
 }
 
-// processJobResume resumes an interrupted job
-func processJobResume(job *Job) {
-	defer func() {
-		if r := recover(); r != nil {
-			updateJobStatusDetailed(job, "error", 0, 0, 0, fmt.Sprintf("Internal error during resume: %v", r))
-		}
-	}()
-	
-	log.Printf("Resuming job %s from status: %s", job.ID, job.Status)
-	
-	// Check if audio file already exists
-	audioFilename := fmt.Sprintf("%s.wav", job.ID)
-	audioPath := filepath.Join("/data", audioFilename)
-	tmpAudioPath := filepath.Join("/tmp", job.ID+".wav")
-	
-	var audioFile string
-	
-	// If audio already downloaded, use existing file
-	if _, err := os.Stat(audioPath); err == nil {
-		log.Printf("Found existing audio file for job %s", job.ID)
-		audioFile = audioPath
-		updateJobStatusDetailed(job, "transcribing", 50, 100, 0, "")
-	} else if _, err := os.Stat(tmpAudioPath); err == nil {
-		log.Printf("Found temporary audio file for job %s", job.ID)
-		audioFile = tmpAudioPath
-		// Copy to data directory
-		if err := copyFile(audioFile, audioPath); err == nil {
-			jobsMu.Lock()
-			job.AudioFile = "/files/" + audioFilename
-			jobsMu.Unlock()
-		}
-		updateJobStatusDetailed(job, "transcribing", 50, 100, 0, "")
-	} else {
-		// Need to re-download audio (job was very early when interrupted)
-		log.Printf("No audio file found, need to restart download for job %s", job.ID)
-		if job.URL == "" {
-			updateJobStatusDetailed(job, "error", 0, 0, 0, "Cannot resume: original URL not saved")
+func (a *app) handleJob(w http.ResponseWriter, r *http.Request) {
+	j, ok := a.get(r.PathValue("id"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, j)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func (a *app) handlePage(w http.ResponseWriter, r *http.Request) {
+	file := r.PathValue("file")
+	id, plain := strings.CutSuffix(file, ".txt")
+	j, ok := a.get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if plain {
+		if j.Status != "done" {
+			http.Error(w, "not ready: "+j.Status+" "+j.Error, http.StatusConflict)
 			return
 		}
-		
-		updateJobStatusDetailed(job, "downloading", 25, 0, 0, "")
-		downloadedAudio, err := downloadAudio(job.ID, job.URL)
-		if err != nil {
-			updateJobStatusDetailed(job, "error", 0, 0, 0, fmt.Sprintf("Download failed: %v", err))
-			return
-		}
-		
-		// Copy audio to data directory for serving
-		if err := copyFile(downloadedAudio, audioPath); err == nil {
-			jobsMu.Lock()
-			job.AudioFile = "/files/" + audioFilename
-			jobsMu.Unlock()
-		}
-		
-		audioFile = downloadedAudio
-		updateJobStatusDetailed(job, "transcribing", 50, 100, 0, "")
-	}
-	
-	// Check if transcript already exists
-	filename := fmt.Sprintf("%s.txt", job.ID)
-	filepath := filepath.Join("/data", filename)
-	if _, err := os.Stat(filepath); err == nil {
-		// Transcript already exists, load it
-		if data, err := os.ReadFile(filepath); err == nil {
-			jobsMu.Lock()
-			job.Status = "done"
-			job.Progress = 100
-			job.AudioProgress = 100
-			job.TranscriptProgress = 100
-			job.Text = string(data)
-			job.File = "/files/" + filename
-			jobsMu.Unlock()
-			saveJobToDisk(job)
-			log.Printf("Job %s already completed, loaded existing transcript", job.ID)
-			return
-		}
-	}
-	
-	// Continue with transcription
-	transcript, err := transcribeAudio(audioFile)
-	if err != nil {
-		updateJobStatusDetailed(job, "error", 0, 100, 0, fmt.Sprintf("Transcription failed: %v", err))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintln(w, j.Text)
 		return
 	}
-
-	// Save result
-	updateJobStatusDetailed(job, "saving", 90, 100, 90, "")
-	if err := os.WriteFile(filepath, []byte(transcript), 0644); err != nil {
-		updateJobStatusDetailed(job, "error", 0, 100, 0, fmt.Sprintf("Save failed: %v", err))
-		return
-	}
-
-	// Complete
-	jobsMu.Lock()
-	job.Status = "done"
-	job.Progress = 100
-	job.AudioProgress = 100
-	job.TranscriptProgress = 100
-	job.Text = transcript
-	job.File = "/files/" + filename
-	jobsMu.Unlock()
-	
-	saveJobToDisk(job)
-	log.Printf("Successfully resumed and completed job %s", job.ID)
-}
-
-func updateJobStatus(job *Job, status string, progress int, error string) {
-	jobsMu.Lock()
-	job.Status = status
-	job.Progress = progress
-	if error != "" {
-		job.Error = error
-	}
-	jobsMu.Unlock()
-}
-
-func updateJobStatusDetailed(job *Job, status string, overallProgress, audioProgress, transcriptProgress int, error string) {
-	jobsMu.Lock()
-	job.Status = status
-	job.Progress = overallProgress
-	job.AudioProgress = audioProgress
-	job.TranscriptProgress = transcriptProgress
-	if error != "" {
-		job.Error = error
-	}
-	jobsMu.Unlock()
-	
-	// Save job state to disk for persistence
-	saveJobToDisk(job)
-}
-
-func copyFile(src, dst string) error {
-	// Simple file copy using os.ReadFile/WriteFile
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return fmt.Errorf("failed to read source file %s: %v", src, err)
-	}
-	
-	err = os.WriteFile(dst, data, 0644)
-	if err != nil {
-		return fmt.Errorf("failed to write destination file %s: %v", dst, err)
-	}
-	
-	log.Printf("Successfully copied audio file: %s -> %s (%d bytes)", src, dst, len(data))
-	return nil
-}
-
-func extractVideoMetadata(job *Job, url string) error {
-	// Use yt-dlp to get video metadata
-	cmd := exec.Command("yt-dlp", "--dump-json", "--no-download", url)
-	output, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("failed to extract metadata: %v", err)
-	}
-	
-	// Parse JSON output
-	var metadata struct {
-		Title       string  `json:"title"`
-		Description string  `json:"description"`
-		Thumbnail   string  `json:"thumbnail"`
-		Duration    float64 `json:"duration"`
-		Channel     string  `json:"channel"`
-		Uploader    string  `json:"uploader"`
-	}
-	
-	if err := json.Unmarshal(output, &metadata); err != nil {
-		return fmt.Errorf("failed to parse metadata JSON: %v", err)
-	}
-	
-	// Update job with metadata
-	jobsMu.Lock()
-	job.Title = metadata.Title
-	job.Description = metadata.Description
-	job.Thumbnail = metadata.Thumbnail
-	job.Duration = int(metadata.Duration)
-	job.ChannelName = metadata.Channel
-	if job.ChannelName == "" {
-		job.ChannelName = metadata.Uploader
-	}
-	jobsMu.Unlock()
-	
-	log.Printf("Extracted metadata for job %s: title=%s, duration=%ds, channel=%s", 
-		job.ID, job.Title, job.Duration, job.ChannelName)
-	
-	return nil
-}
-
-func downloadAudio(jobID, url string) (string, error) {
-	tmpFile := filepath.Join("/tmp", jobID+".wav")
-
-	// Use yt-dlp to download best audio and pipe to ffmpeg for conversion
-	ytCmd := exec.Command("yt-dlp",
-		"-f", "ba",
-		"-o", "-",
-		url,
-		"--quiet")
-
-	ffCmd := exec.Command("ffmpeg",
-		"-i", "pipe:0",
-		"-vn",
-		"-ac", "1",
-		"-ar", "16000",
-		"-f", "wav",
-		tmpFile,
-		"-y") // Overwrite output file
-
-	// Connect yt-dlp output to ffmpeg input
-	pipe, err := ytCmd.StdoutPipe()
-	if err != nil {
-		return "", fmt.Errorf("failed to create pipe: %v", err)
-	}
-	ffCmd.Stdin = pipe
-
-	// Start both commands
-	if err := ffCmd.Start(); err != nil {
-		return "", fmt.Errorf("failed to start ffmpeg: %v", err)
-	}
-
-	if err := ytCmd.Start(); err != nil {
-		return "", fmt.Errorf("failed to start yt-dlp: %v", err)
-	}
-
-	// Wait for completion
-	if err := ytCmd.Wait(); err != nil {
-		return "", fmt.Errorf("yt-dlp failed: %v", err)
-	}
-
-	if err := ffCmd.Wait(); err != nil {
-		return "", fmt.Errorf("ffmpeg failed: %v", err)
-	}
-
-	return tmpFile, nil
-}
-
-func transcribeAudio(audioFile string) (string, error) {
-	// Check audio file size and split if too large
-	fileInfo, err := os.Stat(audioFile)
-	if err != nil {
-		return "", fmt.Errorf("cannot check audio file: %v", err)
-	}
-	
-	// If file is larger than 10MB, split into chunks
-	if fileInfo.Size() > 10*1024*1024 {
-		log.Printf("Audio file is large (%d bytes), splitting into chunks", fileInfo.Size())
-		return transcribeAudioChunked(audioFile)
-	}
-	
-	// Process small files directly
-	return transcribeAudioDirect(audioFile)
-}
-
-func transcribeAudioChunked(audioFile string) (string, error) {
-	chunks, err := splitAudioFile(audioFile)
-	if err != nil {
-		return "", fmt.Errorf("failed to split audio: %v", err)
-	}
-	
-	var fullTranscript strings.Builder
-	for i, chunk := range chunks {
-		log.Printf("Processing chunk %d/%d", i+1, len(chunks))
-		
-		text, err := transcribeAudioDirect(chunk)
-		if err != nil {
-			log.Printf("Chunk %d failed: %v", i+1, err)
-			continue // Skip failed chunks rather than fail entirely
-		}
-		
-		fullTranscript.WriteString(text)
-		fullTranscript.WriteString(" ")
-		
-		// Clean up chunk file
-		os.Remove(chunk)
-	}
-	
-	return strings.TrimSpace(fullTranscript.String()), nil
-}
-
-func splitAudioFile(audioFile string) ([]string, error) {
-	baseDir := filepath.Dir(audioFile)
-	baseName := strings.TrimSuffix(filepath.Base(audioFile), ".wav")
-	
-	chunks := []string{}
-	chunkDuration := 120 // 2 minutes per chunk
-	
-	// Use ffmpeg to split audio into 2-minute chunks
-	for i := 0; i < 10; i++ { // Max 10 chunks (20 minutes total)
-		chunkFile := filepath.Join(baseDir, fmt.Sprintf("%s_chunk_%d.wav", baseName, i))
-		startTime := i * chunkDuration
-		
-		cmd := exec.Command("ffmpeg",
-			"-i", audioFile,
-			"-ss", fmt.Sprintf("%d", startTime),
-			"-t", fmt.Sprintf("%d", chunkDuration),
-			"-c", "copy",
-			chunkFile,
-			"-y") // Overwrite output
-		
-		err := cmd.Run()
-		if err != nil {
-			// No more audio to split
-			break
-		}
-		
-		// Check if chunk has content
-		if info, err := os.Stat(chunkFile); err == nil && info.Size() > 1000 {
-			chunks = append(chunks, chunkFile)
-		} else {
-			os.Remove(chunkFile)
-			break
-		}
-	}
-	
-	return chunks, nil
-}
-
-func transcribeAudioDirect(audioFile string) (string, error) {
-	log.Printf("Transcribing audio file: %s", filepath.Base(audioFile))
-	
-	// Use OpenAI Whisper binary for transcription
-	baseName := strings.TrimSuffix(filepath.Base(audioFile), ".wav")
-	outputDir := "/tmp"
-	
-	// Run whisper command
-	cmd := exec.Command("whisper", 
-		audioFile,
-		"--model", "tiny",
-		"--output_format", "txt",
-		"--output_dir", outputDir,
-		"--verbose", "False")
-	
-	// Capture both stdout and stderr for debugging
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		log.Printf("Whisper command failed: %v, output: %s", err, string(output))
-		return "", fmt.Errorf("whisper transcription failed: %v", err)
-	}
-	
-	log.Printf("Whisper command completed successfully")
-	
-	// Read the generated transcript file
-	transcriptFile := filepath.Join(outputDir, baseName+".txt")
-	transcriptBytes, err := os.ReadFile(transcriptFile)
-	if err != nil {
-		log.Printf("Failed to read transcript file %s: %v", transcriptFile, err)
-		return "", fmt.Errorf("failed to read transcript file: %v", err)
-	}
-	
-	transcript := strings.TrimSpace(string(transcriptBytes))
-	if transcript == "" {
-		return "", fmt.Errorf("empty transcript generated")
-	}
-	
-	// Clean up the transcript file
-	os.Remove(transcriptFile)
-	
-	log.Printf("Successfully transcribed audio, transcript length: %d characters", len(transcript))
-	return transcript, nil
-}
-
-func parseWhisperResponse(output []byte) (string, error) {
-	// Parse JSON response (OpenAI Whisper API format)
-	var response struct {
-		Text string `json:"text"`
-	}
-
-	// Log the raw response for debugging
-	log.Printf("Whisper response: %s", string(output))
-
-	if err := json.Unmarshal(output, &response); err != nil {
-		log.Printf("JSON parsing failed: %v, raw response: %s", err, string(output))
-		// If JSON parsing fails, assume raw text response
-		return string(output), nil
-	}
-
-	if response.Text == "" {
-		return "", fmt.Errorf("empty text response from whisper")
-	}
-
-	// Validate transcript quality  
-	if len(response.Text) < 10 {
-		log.Printf("Warning: Very short transcript (%d chars): %s", len(response.Text), response.Text)
-	}
-
-	return response.Text, nil
-}
-
-func parseWhisperCppResponse(output []byte) string {
-	// whisper.cpp returns different format than go-whisper
-	response := string(output)
-	log.Printf("Whisper.cpp raw response: %s", response)
-	
-	// Try to parse as JSON first
-	var jsonResp struct {
-		Text string `json:"text"`
-	}
-	
-	if err := json.Unmarshal(output, &jsonResp); err == nil && jsonResp.Text != "" {
-		return strings.TrimSpace(jsonResp.Text)
-	}
-	
-	// If not JSON, treat as plain text response
-	return strings.TrimSpace(response)
-}
-
-func isValidYouTubeURL(url string) bool {
-	return strings.Contains(url, "youtube.com") ||
-		strings.Contains(url, "youtu.be") ||
-		strings.Contains(url, "m.youtube.com")
-}
-
-// saveJobToDisk saves job state to disk for persistence
-func saveJobToDisk(job *Job) {
-	jobFile := filepath.Join("/data/jobs", job.ID+".json")
-	data, err := json.MarshalIndent(job, "", "  ")
-	if err != nil {
-		log.Printf("Error marshaling job %s: %v", job.ID, err)
-		return
-	}
-	
-	if err := os.WriteFile(jobFile, data, 0644); err != nil {
-		log.Printf("Error saving job %s to disk: %v", job.ID, err)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := pageTmpl.Execute(w, pageData{Job: j, Paragraphs: strings.Split(j.Text, "\n\n")}); err != nil {
+		log.Printf("page %s: %v", id, err)
 	}
 }
 
-// backgroundWorker processes jobs from the queue one at a time
-func backgroundWorker() {
-	log.Println("Background worker started")
-	
-	for jobID := range jobQueue {
-		log.Printf("Processing job %s from queue", jobID)
-		
-		jobsMu.RLock()
-		job, exists := jobs[jobID]
-		jobsMu.RUnlock()
-		
-		if !exists {
-			log.Printf("Job %s not found in memory", jobID)
-			continue
-		}
-		
-		// Update job to processing status
-		jobsMu.Lock()
-		job.Status = "processing"
-		jobsMu.Unlock()
-		
-		// Process the job
-		processJob(job, job.URL)
-		
-		log.Printf("Completed processing job %s", jobID)
-	}
+type pageData struct {
+	Job
+	Paragraphs []string
 }
 
-// loadJobsFromDisk loads existing jobs from disk on startup
-func loadJobsFromDisk() {
-	jobsDir := "/data/jobs"
-	files, err := os.ReadDir(jobsDir)
-	if err != nil {
-		log.Printf("Could not read jobs directory: %v", err)
-		return
-	}
-	
-	loadedCount := 0
-	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), ".json") {
-			continue
-		}
-		
-		jobFile := filepath.Join(jobsDir, file.Name())
-		data, err := os.ReadFile(jobFile)
-		if err != nil {
-			log.Printf("Error reading job file %s: %v", jobFile, err)
-			continue
-		}
-		
-		var job Job
-		if err := json.Unmarshal(data, &job); err != nil {
-			log.Printf("Error unmarshaling job file %s: %v", jobFile, err)
-			continue
-		}
-		
-		jobsMu.Lock()
-		jobs[job.ID] = &job
-		jobsMu.Unlock()
-		
-		// Resume processing if job was interrupted
-		if job.Status != "done" && job.Status != "error" {
-			log.Printf("Resuming interrupted job: %s", job.ID)
-			// Reset status to allow resumption
-			job.Status = "queued"
-			go processJobResume(&job)
-		}
-		
-		loadedCount++
-	}
-	
-	if loadedCount > 0 {
-		log.Printf("Loaded %d jobs from disk", loadedCount)
-	}
-}
+var pageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{{if ne .Status "done"}}{{if ne .Status "error"}}<meta http-equiv="refresh" content="5">{{end}}{{end}}
+<title>{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}} · transcript</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; padding: 32px 16px; color: #fef9c3;
+         font: 17px/1.7 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: radial-gradient(ellipse at center, #1a1a1a 0%, #0f0f0f 40%, #000 100%) fixed; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px; background: rgba(0,0,0,.9);
+         border: 1px solid rgba(202,138,4,.3); border-radius: 16px;
+         box-shadow: 0 0 0 1px rgba(202,138,4,.5), 0 25px 50px -12px rgba(0,0,0,.8); }
+  .brand { margin: 0 0 12px; color: #ca8a04; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
+  h1 { margin: 0 0 8px; color: #facc15; font-size: 26px; line-height: 1.3; }
+  .meta { margin: 0 0 24px; color: #a3a3a3; font-size: 14px; }
+  .meta a { color: #eab308; }
+  .actions { display: flex; gap: 12px; margin-bottom: 28px; }
+  button, .actions a { font: 600 14px system-ui, sans-serif; padding: 9px 18px; border-radius: 6px;
+         cursor: pointer; text-decoration: none; }
+  button { background: #ca8a04; color: #000; border: 1px solid #eab308; }
+  button:hover { background: #eab308; }
+  .actions a { background: #000; color: #facc15; border: 1px solid rgba(202,138,4,.5); }
+  #text p { margin: 0 0 1.1em; }
+  .status { color: #facc15; }
+  .error { color: #fca5a5; }
+  @media (max-width: 600px) { main { padding: 20px; } h1 { font-size: 22px; } }
+</style>
+</head>
+<body>
+<main>
+  <p class="brand">v-transcribe</p>
+  <h1>{{if .Title}}{{.Title}}{{else}}{{.ID}}{{end}}</h1>
+  <p class="meta">{{if .Channel}}{{.Channel}} · {{end}}{{if .Method}}{{.Method}}{{if .Language}} ({{.Language}}){{end}} · {{end}}<a href="{{.URL}}" target="_blank" rel="noopener">Open on YouTube</a></p>
+  {{if eq .Status "done"}}
+  <div class="actions"><button id="copy" type="button">Copy</button><a href="/t/{{.ID}}.txt">Plain text</a></div>
+  <article id="text">{{range .Paragraphs}}<p>{{.}}</p>{{end}}</article>
+  <script>
+    document.getElementById('copy').onclick = function () {
+      var range = document.createRange();
+      range.selectNodeContents(document.getElementById('text'));
+      var sel = getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('copy');
+      sel.removeAllRanges();
+      this.textContent = 'Copied';
+    };
+  </script>
+  {{else if eq .Status "error"}}
+  <p class="error">Failed: {{.Error}}</p>
+  {{else}}
+  <p class="status">{{if eq .Status "queued"}}Waiting in the queue…{{else}}Transcribing…{{end}} This page refreshes on its own.</p>
+  {{end}}
+</main>
+</body>
+</html>
+`))

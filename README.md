@@ -1,190 +1,57 @@
-# YouTube Transcription Service
+# v-transcribe
 
-A self-hosted YouTube transcription service built with Go, HTMX, and Docker Compose. Downloads YouTube videos, extracts audio, and generates transcripts using OpenAI Whisper.
+Turns a YouTube link into text, on the media server. It tries, in order:
 
-## Features
+1. the video's own captions (its language, else English, else the first),
+2. YouTube's auto captions in the spoken language (never a machine translation),
+3. whisper.cpp (`ggml-small`, CPU) on the audio, for videos up to 120 minutes.
 
-- 🎥 Download audio from YouTube videos using yt-dlp
-- ⚡ **Fast transcription** using optimized Whisper tiny model (5-10x faster)
-- 🎙️ High-quality transcription using OpenAI Whisper
-- 📱 Beautiful, responsive web interface with HTMX
-- 📁 Download both audio and transcript files
-- 📋 Copy transcripts to clipboard with feedback
-- 🐳 Easy deployment with Docker Compose
-- 📊 Real-time progress tracking with separate audio/transcription phases
-- 🔄 **Job persistence** - survives restarts and continues processing
-- 🛡️ **Reliable processing** with retry logic and timeout handling
+Transcripts are pages at `http://transcribe.local/t/VIDEO_ID` (black and yellow, with a Copy
+button) and plain text at `http://transcribe.local/t/VIDEO_ID.txt`.
 
-## Prerequisites
+## API
 
-- Docker ≥ 25 & docker-compose plugin
-- **2GB RAM minimum** for `tiny` model, 4GB recommended
-- Ubuntu/Linux environment
+Listens on `127.0.0.1:8792` on the server. Only `GET /t/*` is reachable from the LAN.
 
-## Quick Start
+| Request | Answer |
+| --- | --- |
+| `POST /job` `{"url": "https://youtu.be/..."}` | the job as JSON. The same video again returns the existing job; a failed one starts over. 400 for anything but a single-video YouTube link, 503 when 20 are already queued. |
+| `GET /job/{id}` | the job: `status` is `queued`, `running`, `done` or `error`, plus `title`, `channel`, `method` (`captions`, `auto-captions`, `whisper`), `text`, `error` |
+| `GET /t/{id}` | the transcript page (refreshes itself while the job runs) |
+| `GET /t/{id}.txt` | the text, 409 until it's done |
+| `GET /health` | `ok` |
 
-1. **Clone and setup**:
-   ```bash
-   git clone https://github.com/yevhenii-viktorov/v-transcribe.git
-   cd v-transcribe
-   ```
-
-2. **Start the services**:
-   ```bash
-   docker compose up -d --build
-   ```
-
-3. **Access the application**:
-   Open http://localhost in your browser
-
-4. **Use the service**:
-   - Paste a YouTube URL
-   - Click "Transcribe"
-   - Wait for processing to complete
-   - Copy text or download the transcript file
-
-## Architecture
-
-```
-┌──────────┐    POST /job        ┌──────────────┐
-│  Frontend│ ───────────────────▶│   Go API      │
-│  (HTMX)  │  job-id JSON        │  container    │
-└──────────┘                     │ (yt-dlp +     │
-▲    GET /job/:id           │  ffmpeg)      │
-│  transcript / download    └──────┬────────┘
-│                                  │ WAV
-┌────┴─────────┐  HTTP (OpenAI-style)   ▼
-│ go-whisper   │◀───────────────────────┘
-│ model server │      text / srt
-└──────────────┘
-```
-
-## Services
-
-- **nginx**: Serves frontend and handles file downloads
-- **api**: Go backend for job management and orchestration  
-- **whisper**: OpenAI Whisper transcription service
-
-## Configuration
-
-### Environment Configuration
-
-The application uses a structured configuration approach:
-
-- **`config/default.env`**: Non-secret defaults (committed to repo)
-- **`config/secrets.env.example`**: Template for secrets (committed to repo)
-- **`config/secrets.env`**: Your actual secrets (ignored by git)
-
-Environment files are loaded in order: defaults first, then secrets override defaults.
-
-### Initial Setup
+The job ID is the YouTube video ID. On the server:
 
 ```bash
-# Copy secrets template (done automatically by scripts)
-cp config/secrets.env.example config/secrets.env
-
-# Edit with your actual values if needed
-nano config/secrets.env
+curl -s -X POST 127.0.0.1:8792/job -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
+curl -s 127.0.0.1:8792/job/dQw4w9WgXcQ
 ```
 
-### GPU Support (Optional)
+One job runs at a time. A job still queued or running when the service restarts is marked failed.
+yt-dlp updates itself before every job, since it breaks whenever YouTube changes.
 
-For faster transcription with NVIDIA GPU, uncomment the GPU section in `docker-compose.yml`:
-
-```yaml
-deploy:
-  resources:
-    reservations:
-      devices:
-        - driver: nvidia
-          capabilities: [gpu]
-```
-
-### Model Size
-
-Edit the Whisper model in `docker-compose.yml`:
-
-```yaml
-environment:
-  - WHISPER_MODEL=ggml-small-q5_0.bin  # For less RAM
-  - WHISPER_MODEL=ggml-large-q5_0.bin  # For better accuracy
-```
-
-## Development
-
-### Local Go Development
+## Deploy
 
 ```bash
-cd api
-go mod tidy
-go run main.go
+make test     # gofmt, vet, unit tests (-race); needs only Go
+make deploy   # test, rsync to media-server:/opt/v-transcribe, docker compose up -d --build there
+make logs
 ```
 
-### Frontend Development
-
-The frontend is pure HTML/HTMX/Tailwind - just edit `frontend/index.html` and refresh.
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Out of memory**: Use smaller Whisper model (`ggml-small-q5_0.bin`)
-2. **YouTube download fails**: Check if yt-dlp needs updating
-3. **Transcription fails**: Ensure Whisper service is running and accessible
-
-### Logs
+The image builds whisper.cpp from source on the server (so it uses its CPU's AVX2). The model is
+not in the image: download it once into `/opt/v-transcribe/models/` (the connection to Hugging Face
+is slow and uneven, so resume with `-C -`):
 
 ```bash
-# View all logs
-docker compose logs -f
-
-# View specific service logs
-docker compose logs -f api
-docker compose logs -f whisper
+cd /opt/v-transcribe/models && curl -fL -C - -o ggml-small.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
 ```
 
-### Cleanup
+Settings are environment variables in `docker-compose.yml`: `WHISPER_THREADS` (3 of the VM's
+4 vCPUs), `MAX_WHISPER_MINUTES` (120), `WHISPER_MODEL`, `LISTEN`, `DATA_DIR`. Jobs are JSON files in
+`/opt/v-transcribe/data/jobs/`.
 
-```bash
-# Stop services
-docker compose down
-
-# Remove volumes (transcripts and models)
-docker compose down -v
-```
-
-## File Structure
-
-```
-v-transcribe/
-├── api/
-│   └── main.go           # Go backend API
-├── frontend/
-│   └── index.html        # HTMX frontend
-├── config/
-│   ├── default.env       # Non-secret defaults
-│   ├── secrets.env.example # Secrets template
-│   └── secrets.env       # Your secrets (gitignored)
-├── docker/
-│   └── Dockerfile.api    # API container build
-├── scripts/
-│   ├── test_locally.sh   # Local development setup
-│   └── cleanup.sh        # Cleanup script
-├── docs/
-│   └── DESIGN.md         # System architecture and design  
-├── docker-compose.yml    # Full production setup
-├── docker-compose.local.yml # Local development setup
-├── nginx.conf           # Nginx configuration
-├── go.mod               # Go dependencies
-└── README.md           # This file
-```
-
-## API Endpoints
-
-- `POST /job` - Submit transcription job
-- `GET /job/{id}` - Get job status and results
-- `GET /files/{filename}` - Download transcript files
-
-## License
-
-MIT License
+`transcribe.local` is the `lan-name@transcribe` avahi service plus a site in
+`/opt/lan-proxy/Caddyfile` that passes only `GET`/`HEAD` on `/t/*`, LAN only.

@@ -1,27 +1,31 @@
-FROM golang:1.24-alpine AS build
-
+FROM golang:1.24-bookworm AS app
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
+COPY go.mod ./
+COPY api/ ./api/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /v-transcribe ./api
 
-COPY api/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app .
+# Built on the server it runs on, so whisper.cpp uses that CPU's instructions (AVX2).
+FROM debian:bookworm-slim AS whisper
+ARG WHISPER_CPP=v1.9.6
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch ${WHISPER_CPP} https://github.com/ggml-org/whisper.cpp /whisper.cpp \
+ && cmake -S /whisper.cpp -B /whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /whisper.cpp/build -j --target whisper-cli
 
-FROM ubuntu:22.04
-
-RUN apt-get update && apt-get install -y \
-    python3 \
-    python3-pip \
-    ffmpeg \
-    curl \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir yt-dlp openai-whisper
-
-RUN mkdir -p /data && chmod 755 /data
-
-COPY --from=build /app /app
-
-EXPOSE 8081
-
-ENTRYPOINT ["/app"]
+FROM debian:bookworm-slim
+ARG DENO=v2.9.8
+# yt-dlp lives in a folder the app's user owns, so `yt-dlp -U` can replace it before each job.
+# Deno runs YouTube's JavaScript challenges for yt-dlp.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 ca-certificates curl unzip \
+ && curl -fsSL -o /tmp/deno.zip https://github.com/denoland/deno/releases/download/${DENO}/deno-x86_64-unknown-linux-gnu.zip \
+ && unzip -q /tmp/deno.zip -d /usr/local/bin && rm /tmp/deno.zip \
+ && mkdir /opt/yt-dlp \
+ && curl -fsSL -o /opt/yt-dlp/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
+ && chmod 755 /opt/yt-dlp/yt-dlp && chown -R 1000:1000 /opt/yt-dlp \
+ && apt-get purge -y unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+COPY --from=whisper /whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=app /v-transcribe /usr/local/bin/v-transcribe
+ENV PATH=/opt/yt-dlp:$PATH HOME=/tmp
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/v-transcribe"]

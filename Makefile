@@ -1,33 +1,18 @@
-.PHONY: help build lint test local clean
+SERVER := media-server
+DIR := /opt/v-transcribe
 
-# Default target
+.PHONY: help test deploy logs
+
 help: ## Show this help message
-	@echo "Available targets:"
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-15s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-8s %s\n", $$1, $$2}'
 
-build: ## Build the Go API binary
-	@echo "Building Go API..."
-	cd api && go mod tidy && go build -o ../bin/api main.go
-	@echo "✓ Built binary: bin/api"
+test: ## Vet and run the unit tests
+	cd api && test -z "$$(gofmt -l .)" && go vet ./... && go test -race ./...
 
-lint: ## Run golangci-lint on the Go code
-	@echo "Running golangci-lint..."
-	cd api && golangci-lint run
-	@echo "✓ Linting complete"
+deploy: test ## Copy to the media server, rebuild and restart there
+	rsync -a --delete --exclude .git --exclude .claude --exclude data --exclude transcripts \
+		--exclude whisper-models --exclude models --exclude config ./ $(SERVER):$(DIR)/
+	ssh $(SERVER) 'cd $(DIR) && mkdir -p data && docker compose up -d --build'
 
-test: ## Run unit tests
-	@echo "Running unit tests..."
-	cd api && go test -v ./...
-	@echo "✓ Tests complete"
-
-local: ## Start local development environment
-	@echo "Starting local development environment..."
-	./scripts/test_locally.sh
-
-clean: ## Clean up containers, volumes, and build artifacts
-	@echo "Cleaning up..."
-	docker-compose -f docker-compose.local.yml down -v 2>/dev/null || true
-	rm -rf bin/
-	rm -rf transcripts/
-	rm -rf whisper-models/
-	@echo "✓ Cleanup complete"
+logs: ## Follow the service's log on the server
+	ssh $(SERVER) docker logs --tail 100 -f v-transcribe

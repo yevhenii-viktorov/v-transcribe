@@ -1,0 +1,9 @@
+.git
+.claude
+data
+transcripts
+whisper-models
+models
+config
+docs
+tasks
