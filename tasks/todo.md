@@ -92,3 +92,6 @@ Steps 6-8 (field, Action, toast, Service) moved to that repo's backlog:
 - Live on media-server with `transcribe.local` serving read-only pages. Steps 6-8 (home.local)
   became a home-dashboard backlog item. Step 9 (`yt-transcript` for Claude) went to this repo's
   backlog, along with an end-to-end check of the Whisper path through the API.
+- 2026-12-05: this checkout, `/opt/v-transcribe` on media-server, became the live folder (like the
+  other apps in /opt). `make test` runs in a golang container and `make deploy` rebuilds in place.
+  The Mac checkout and its T3 project were retired; T3 lists the project under media-server.
